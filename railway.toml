@@ -1,9 +1,8 @@
 [build]
 builder = "nixpacks"
-buildCommand = "pip install -r apps/api/requirements.txt"
 
 [deploy]
-startCommand = "cd apps/api && uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+startCommand = "cd apps/api && pip install -r requirements.txt && uvicorn app.main:app --host 0.0.0.0 --port $PORT"
 healthcheckPath = "/health/"
-healthcheckTimeout = 30
+healthcheckTimeout = 60
 restartPolicyType = "on_failure"
