@@ -12,4 +12,4 @@ jobs:
     steps:
       - name: Ping Render Backend Health Endpoint
         run: |
-          curl -s https://queryspeak-api.onrender.com/health
+          curl -s https://${{ vars.RAILWAY_URL }}/health/

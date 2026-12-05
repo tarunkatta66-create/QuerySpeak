@@ -18,7 +18,7 @@ router = APIRouter(tags=["Query Engine"])
 
 READONLY_DB_ENV = os.getenv("READONLY_DEMO_DB_URL") or os.getenv("DEMO_DATABASE_URL")
 READONLY_DB_URL = (
-    READONLY_DB_ENV or "mysql+pymysql://root:rootpassword@localhost:3306/queryspeak_demo_shop"
+    READONLY_DB_ENV or "postgresql+psycopg2://postgres:postgres@localhost:5432/queryspeak_demo_shop"
 )
 
 # Mock table rows for demonstration if MySQL is unreachable
@@ -43,7 +43,7 @@ def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]], int
     try:
         engine = create_engine(
             READONLY_DB_URL,
-            connect_args={"connect_timeout": 3, "ssl": {"ssl": {}}}
+            connect_args={"connect_timeout": 3, "sslmode": "require"}
         )
         with engine.connect() as conn:
             result = conn.execute(text(sql))

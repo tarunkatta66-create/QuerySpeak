@@ -1,5 +1,5 @@
 from typing import Tuple
-import google.generativeai as genai
+from groq import Groq
 
 from app.core.config import settings
 from app.services.schema_service import get_formatted_schema_context
@@ -33,15 +33,16 @@ def generate_sql_query(prompt: str) -> Tuple[str, str]:
     )
 
     try:
-        genai.configure(api_key=settings.GEMINI_API_KEY)
-        model = genai.GenerativeModel("gemini-3.8-flash")
-        response = model.generate_content(
-            full_prompt,
-            generation_config=genai.GenerationConfig(temperature=0),
+        client = Groq(api_key=settings.GROQ_API_KEY)
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": full_prompt}],
+            temperature=0,
+            max_tokens=512,
         )
-        raw_output = response.text
+        raw_output = response.choices[0].message.content.strip()
     except Exception as exc:
-        print(f"GEMINI ERROR DETAIL: {repr(exc)}")
+        print(f"GROQ ERROR DETAIL: {repr(exc)}")
         raise ValueError("SQL generation service is temporarily unavailable. Please try again.") from exc
 
     sql_text = raw_output.strip()
