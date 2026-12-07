@@ -3,9 +3,9 @@ import os
 from sqlalchemy import create_engine, inspect
 
 
-DEMO_DB_ENV = os.getenv("DEMO_DATABASE_URL") or os.getenv("READONLY_DEMO_DB_URL")
+DEMO_DB_ENV = os.getenv("READONLY_DEMO_DB_URL") or os.getenv("DEMO_DATABASE_URL")
 DEMO_DB_URL = (
-    DEMO_DB_ENV or "mysql+pymysql://root:rootpassword@localhost:3306/queryspeak_demo_shop"
+    DEMO_DB_ENV or "postgresql+psycopg2://postgres:postgres@localhost:5432/queryspeak_demo_shop"
 )
 
 # Mock schema fallback if MySQL database connection is offline during development/testing
@@ -22,7 +22,7 @@ def introspect_schema() -> Dict[str, List[str]]:
     try:
         engine = create_engine(
             DEMO_DB_URL,
-            connect_args={"connect_timeout": 3, "ssl": {"ssl": {}}}
+            connect_args={"connect_timeout": 3, "sslmode": "require"}
         )
         inspector = inspect(engine)
         table_names = inspector.get_table_names()
