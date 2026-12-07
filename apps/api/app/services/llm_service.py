@@ -35,7 +35,7 @@ def generate_sql_query(prompt: str) -> Tuple[str, str]:
     try:
         client = Groq(api_key=settings.GROQ_API_KEY)
         response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             messages=[{"role": "user", "content": full_prompt}],
             temperature=0,
             max_tokens=512,
