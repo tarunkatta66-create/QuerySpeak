@@ -2,26 +2,48 @@ import time
 import os
 from typing import List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import create_engine, text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import text
 
 from app.db.session import get_db
 from app.api.v1.deps import get_current_user
 from app.models.models import User, QueryHistory
 from app.schemas.query import QueryGenerateRequest, QueryGenerateResponse
-from app.services.llm_service import generate_sql_query
-from app.services.validator_service import validate_sql
+from app.services.llm_service import generate_sql_with_explanation
+from app.services.sql_guard import check_sql
 
 # FIXED: Removed prefix="/query" to avoid double-prefixing (/api/v1/query/query/generate)
 router = APIRouter(tags=["Query Engine"])
 
 READONLY_DB_ENV = os.getenv("READONLY_DEMO_DB_URL") or os.getenv("DEMO_DATABASE_URL")
-READONLY_DB_URL = (
-    READONLY_DB_ENV or "postgresql+psycopg2://postgres:postgres@localhost:5432/queryspeak_demo_shop"
+
+
+def _to_asyncpg_url(url: str) -> str:
+    if url.startswith("postgresql+psycopg2://"):
+        return url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+asyncpg://", 1)
+    return url
+
+
+READONLY_DB_URL = _to_asyncpg_url(
+    READONLY_DB_ENV or "postgresql+asyncpg://postgres:postgres@localhost:5432/queryspeak_demo_shop"
 )
 
-# Mock table rows for demonstration if MySQL is unreachable
+_readonly_engine = (
+    create_async_engine(
+        READONLY_DB_URL,
+        pool_size=3,
+        max_overflow=2,
+        connect_args={"ssl": True},
+    )
+    if READONLY_DB_ENV
+    else None
+)
+
+# Mock table rows for demonstration if demo DB is not configured
 MOCK_RESULT_DATA = {
     "columns": ["customer_name", "total_orders", "total_revenue"],
     "rows": [
@@ -38,25 +60,24 @@ class QueryExecuteRequest(BaseModel):
     sql: str
 
 
-def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]], int]:
+async def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]], int, bool]:
     start_time = time.time()
-    try:
-        engine = create_engine(
-            READONLY_DB_URL,
-            connect_args={"connect_timeout": 3, "sslmode": "require"}
-        )
-        with engine.connect() as conn:
-            result = conn.execute(text(sql))
-            columns = list(result.keys())
-            rows = [dict(zip(columns, row)) for row in result.fetchall()]
-            elapsed_ms = int((time.time() - start_time) * 1000)
-            return columns, rows, elapsed_ms
-    except Exception as e:
-        if READONLY_DB_ENV:
-            print(f"DEMO DB EXECUTION ERROR: {repr(e)}")
-            raise e
+    if _readonly_engine is None:
         elapsed_ms = int((time.time() - start_time) * 1000)
-        return MOCK_RESULT_DATA["columns"], MOCK_RESULT_DATA["rows"], elapsed_ms
+        return MOCK_RESULT_DATA["columns"], MOCK_RESULT_DATA["rows"], elapsed_ms, False
+
+    try:
+        async with _readonly_engine.connect() as conn:
+            result = await conn.execute(text(sql))
+            columns = list(result.keys())
+            fetched = result.fetchmany(1001)
+            truncated = len(fetched) > 1000
+            rows = [dict(zip(columns, row)) for row in fetched[:1000]]
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return columns, rows, elapsed_ms, truncated
+    except Exception as e:
+        print(f"DEMO DB EXECUTION ERROR: {repr(e)}")
+        raise e
 
 
 @router.post("/generate", response_model=QueryGenerateResponse)
@@ -71,25 +92,35 @@ async def generate_and_execute_query(
             detail="Prompt query string cannot be empty.",
         )
 
-    # 1. Translate prompt to SQL via LLM service & validate via SQLGlot
+    # 1. Translate prompt to SQL via LLM service
     try:
-        nl_query, generated_sql = generate_sql_query(request.prompt)
+        nl_query, generated_sql, explanation = generate_sql_with_explanation(request.prompt)
     except ValueError as err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(err),
         )
 
-    # 2. Re-validate via validator_service
-    is_valid, error_msg, sanitized_sql = validate_sql(generated_sql)
-    if not is_valid or not sanitized_sql:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Query safety validation failed: {error_msg}",
-        )
+    # 2. Enforce SQL guard
+    guard = check_sql(generated_sql, mode="demo", own_schema=None)
+    if not guard.ok:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
 
-    # 3. Execute SQL query against read-only demo database
-    columns, rows, execution_time_ms = execute_sql_readonly(sanitized_sql)
+    # 3. Execute ONLY guard.sql against read-only demo database (with 1 retry on execution error)
+    try:
+        columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
+    except Exception as exec_err:
+        try:
+            nl_query, retry_sql, explanation = generate_sql_with_explanation(
+                request.prompt, error_context=str(exec_err)
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
+        guard = check_sql(retry_sql, mode="demo", own_schema=None)
+        if not guard.ok:
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
+        columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
 
     # 4. Save execution record to QueryHistory app metadata DB
     try:
@@ -97,7 +128,7 @@ async def generate_and_execute_query(
             user_id=current_user.id,
             connection_id=None,
             natural_language_query=nl_query,
-            generated_sql=sanitized_sql,
+            generated_sql=guard.sql,
             was_successful=True,
             execution_time_ms=execution_time_ms,
         )
@@ -109,11 +140,13 @@ async def generate_and_execute_query(
 
     return QueryGenerateResponse(
         natural_language_query=nl_query,
-        generated_sql=sanitized_sql,
+        generated_sql=guard.sql,
         columns=columns,
         rows=rows,
         execution_time_ms=execution_time_ms,
         was_successful=True,
+        truncated=truncated,
+        explanation=explanation,
     )
 
 
@@ -129,16 +162,13 @@ async def execute_sql_query(
             detail="SQL query string cannot be empty.",
         )
 
-    # 1. Validate SQL via validator_service
-    is_valid, error_msg, sanitized_sql = validate_sql(request.sql)
-    if not is_valid or not sanitized_sql:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Query safety validation failed: {error_msg}",
-        )
+    # 1. Enforce SQL guard
+    guard = check_sql(request.sql, mode="demo", own_schema=None)
+    if not guard.ok:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
 
-    # 2. Execute SQL query against read-only demo database
-    columns, rows, execution_time_ms = execute_sql_readonly(sanitized_sql)
+    # 2. Execute ONLY guard.sql against read-only demo database
+    columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
 
     # 3. Save execution record to QueryHistory app metadata DB
     nl_query = "(edited SQL — no natural language)"
@@ -147,7 +177,7 @@ async def execute_sql_query(
             user_id=current_user.id,
             connection_id=None,
             natural_language_query=nl_query,
-            generated_sql=sanitized_sql,
+            generated_sql=guard.sql,
             was_successful=True,
             execution_time_ms=execution_time_ms,
         )
@@ -159,9 +189,10 @@ async def execute_sql_query(
 
     return QueryGenerateResponse(
         natural_language_query=nl_query,
-        generated_sql=sanitized_sql,
+        generated_sql=guard.sql,
         columns=columns,
         rows=rows,
         execution_time_ms=execution_time_ms,
         was_successful=True,
+        truncated=truncated,
     )

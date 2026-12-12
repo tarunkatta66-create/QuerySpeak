@@ -13,4 +13,6 @@ class QueryGenerateResponse(BaseModel):
     rows: List[Dict[str, Any]]
     execution_time_ms: int
     was_successful: bool = True
+    truncated: bool = False
+    explanation: Optional[str] = None
     error: Optional[str] = None

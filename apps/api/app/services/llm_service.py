@@ -1,67 +1,150 @@
-from typing import Tuple
+import hashlib
+import json
+from collections import OrderedDict
+from typing import Optional, Tuple
 from groq import Groq
 
 from app.core.config import settings
 from app.services.schema_service import get_formatted_schema_context
-from app.services.validator_service import validate_sql
+from app.services.sql_guard import check_sql
 
 
 FEW_SHOT_EXAMPLES = """
 Few-Shot Prompt Translation Examples:
 -------------------------------------
 User Prompt: "Top 5 customers by revenue"
-Generated SQL: SELECT c.full_name, COUNT(o.id) AS total_orders, SUM(oi.quantity * oi.unit_price) AS total_revenue FROM customers c JOIN orders o ON c.id = o.customer_id JOIN order_items oi ON o.id = oi.order_id GROUP BY c.id, c.full_name ORDER BY total_revenue DESC LIMIT 5;
+Response: {"sql": "SELECT c.name, COUNT(o.id) AS total_orders, SUM(oi.quantity * p.price) AS total_revenue FROM demo.customers c JOIN demo.orders o ON c.id = o.customer_id JOIN demo.order_items oi ON o.id = oi.order_id JOIN demo.products p ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY total_revenue DESC LIMIT 5", "explanation": "Top 5 customers ranked by total revenue."}
 
-User Prompt: "Products out of stock"
-Generated SQL: SELECT name, price, stock_quantity FROM products WHERE stock_quantity = 0;
-
-User Prompt: "Monthly active customer orders in 2026"
-Generated SQL: SELECT DATE_FORMAT(order_date, '%Y-%m') AS month, COUNT(DISTINCT customer_id) AS total_customers FROM orders WHERE YEAR(order_date) = 2026 GROUP BY month ORDER BY month ASC;
+User Prompt: "Products in Electronics"
+Response: {"sql": "SELECT name, category, price FROM demo.products WHERE category = 'Electronics'", "explanation": "Lists all products in the Electronics category."}
 """
 
+_CACHE_MAX = 200
+_QUERY_CACHE: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 
-def generate_sql_query(prompt: str) -> Tuple[str, str]:
-    schema_context = get_formatted_schema_context()
 
-    full_prompt = (
-        "SQL Dialect: MySQL\n\n"
-        f"{schema_context}\n\n"
-        f"{FEW_SHOT_EXAMPLES}\n\n"
-        "Output ONLY the SQL query. No explanation, no markdown code fences, no comments. "
-        "If the user's request cannot be answered with the given schema, output exactly: NO_VALID_QUERY\n\n"
-        f"User Request: {prompt}"
-    )
-
-    try:
-        client = Groq(api_key=settings.GROQ_API_KEY)
-        response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=[{"role": "user", "content": full_prompt}],
-            temperature=0,
-            max_tokens=512,
-        )
-        raw_output = response.choices[0].message.content.strip()
-    except Exception as exc:
-        print(f"GROQ ERROR DETAIL: {repr(exc)}")
-        raise ValueError("SQL generation service is temporarily unavailable. Please try again.") from exc
-
-    sql_text = raw_output.strip()
-    if sql_text.startswith("```"):
-        lines = sql_text.splitlines()
+def _strip_fences(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
         if lines and lines[0].startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
-        sql_text = "\n".join(lines).strip()
+        s = "\n".join(lines).strip()
+    return s
+
+
+def _call_groq(client: Groq, messages: list[dict[str, str]], model: str = "llama-3.3-70b-versatile") -> str:
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0,
+            max_tokens=512,
+        )
+        return (response.choices[0].message.content or "").strip()
+    except Exception as exc:
+        err_str = repr(exc).lower()
+        if model != "openai/gpt-oss-20b" and ("429" in err_str or "model_not_found" in err_str or "rate_limit" in err_str):
+            response = client.chat.completions.create(
+                model="openai/gpt-oss-20b",
+                messages=messages,
+                temperature=0,
+                max_tokens=512,
+            )
+            return (response.choices[0].message.content or "").strip()
+        raise
+
+
+def generate_sql_with_explanation(prompt: str, error_context: Optional[str] = None) -> Tuple[str, str, str]:
+    schema_context = get_formatted_schema_context()
+    schema_hash = hashlib.sha256(schema_context.encode("utf-8")).hexdigest()
+    normalized_question = " ".join(prompt.strip().lower().split())
+    cache_key = (normalized_question, schema_hash)
+
+    if error_context is None and cache_key in _QUERY_CACHE:
+        _QUERY_CACHE.move_to_end(cache_key)
+        cached_sql, cached_exp = _QUERY_CACHE[cache_key]
+        return prompt, cached_sql, cached_exp
+
+    system_prompt = (
+        "You are a SQL generator. Rules:\n"
+        "- PostgreSQL only.\n"
+        "- Single SELECT statement only.\n"
+        "- Use tables only from the provided schema.\n"
+        "- No comments in SQL.\n"
+        "- Output strict JSON only with keys \"sql\" and \"explanation\": "
+        "{\"sql\": \"...\", \"explanation\": \"...\"}.\n"
+        "- If the user's request cannot be answered with the given schema, output: "
+        "{\"sql\": \"NO_VALID_QUERY\", \"explanation\": \"Cannot map request to schema.\"}\n\n"
+        f"{schema_context}\n\n"
+        f"{FEW_SHOT_EXAMPLES}"
+    )
+
+    user_content = f"User Request: {prompt}"
+    if error_context:
+        user_content += (
+            f"\n\nThe previous SQL failed with this PostgreSQL error:\n{error_context}\n"
+            "Fix the SQL and return strict JSON {\"sql\": \"...\", \"explanation\": \"...\"}."
+        )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+    try:
+        client = Groq(api_key=settings.GROQ_API_KEY)
+        raw_output = _call_groq(client, messages)
+    except Exception as exc:
+        print(f"GROQ ERROR DETAIL: {repr(exc)}")
+        raise ValueError("SQL generation service is temporarily unavailable. Please try again.") from exc
+
+    parsed = None
+    for attempt in range(2):
+        try:
+            parsed = json.loads(_strip_fences(raw_output))
+            if isinstance(parsed, dict) and "sql" in parsed:
+                break
+            parsed = None
+        except Exception:
+            parsed = None
+        if attempt == 0:
+            try:
+                retry_messages = messages + [
+                    {"role": "assistant", "content": raw_output},
+                    {"role": "user", "content": "Your output was not valid JSON. Return ONLY valid JSON: {\"sql\": \"...\", \"explanation\": \"...\"}."},
+                ]
+                raw_output = _call_groq(client, retry_messages)
+            except Exception as exc:
+                print(f"GROQ ERROR DETAIL: {repr(exc)}")
+                raise ValueError("SQL generation service is temporarily unavailable. Please try again.") from exc
+
+    if not parsed or not isinstance(parsed.get("sql"), str):
+        raise ValueError("SQL generation service returned an invalid response. Please try again.")
+
+    sql_text = parsed["sql"].strip()
+    explanation = str(parsed.get("explanation") or "")
 
     if sql_text.upper() == "NO_VALID_QUERY":
         raise ValueError(
             "I couldn't map that request to the available data "
-            "(tables: categories, products, customers, orders, order_items). Try rephrasing."
+            "(tables: customers, products, orders, order_items). Try rephrasing."
         )
 
-    is_valid, error_msg, sanitized_sql = validate_sql(sql_text)
-    if not is_valid or not sanitized_sql:
-        raise ValueError(f"Generated SQL failed safety validation: {error_msg}")
+    guard = check_sql(sql_text, mode="demo", own_schema=None)
+    if not guard.ok:
+        raise ValueError(f"Generated SQL failed safety validation: {guard.reason}")
 
-    return prompt, sanitized_sql
+    if error_context is None:
+        _QUERY_CACHE[cache_key] = (guard.sql, explanation)
+        if len(_QUERY_CACHE) > _CACHE_MAX:
+            _QUERY_CACHE.popitem(last=False)
+
+    return prompt, guard.sql, explanation
+
+
+def generate_sql_query(prompt: str) -> Tuple[str, str]:
+    nl_query, sql, _ = generate_sql_with_explanation(prompt)
+    return nl_query, sql
