@@ -67,9 +67,13 @@ export async function getCurrentUser(): Promise<UserOut> {
   return res.data;
 }
 
-export async function generateQuery(prompt: string): Promise<QueryGenerateResponse> {
+export async function generateQuery(
+  prompt: string,
+  source: 'demo' | 'sandbox' = 'demo'
+): Promise<QueryGenerateResponse> {
   const res = await apiClient.post<QueryGenerateResponse>('/query/generate', {
     prompt,
+    source,
   });
   return res.data;
 }
@@ -79,4 +83,57 @@ export async function executeSql(sql: string): Promise<QueryGenerateResponse> {
     sql,
   });
   return res.data;
+}
+
+export interface DatasetPreviewColumn {
+  name: string;
+  type: string;
+  nulls: number;
+  sample: unknown;
+}
+
+export interface DatasetPreviewTable {
+  table_name: string;
+  source: string;
+  row_count: number;
+  columns: DatasetPreviewColumn[];
+  sample_rows: Array<Record<string, unknown>>;
+  warnings: string[];
+}
+
+export interface DatasetPreviewResponse {
+  tables: DatasetPreviewTable[];
+}
+
+export interface DatasetImportResponse {
+  imported: Array<{ table: string; rows: number; columns: number }>;
+}
+
+export interface SandboxTableInfo {
+  name: string;
+  columns: Array<{ name: string; type: string }>;
+  rows: number;
+}
+
+export async function previewDataset(formData: FormData): Promise<DatasetPreviewResponse> {
+  const res = await apiClient.post<DatasetPreviewResponse>('/datasets/preview', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  return res.data;
+}
+
+export async function importDataset(formData: FormData): Promise<DatasetImportResponse> {
+  const res = await apiClient.post<DatasetImportResponse>('/datasets/import', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  return res.data;
+}
+
+export async function listSandboxTables(): Promise<{ tables: SandboxTableInfo[] }> {
+  const res = await apiClient.get<{ tables: SandboxTableInfo[] }>('/datasets/tables');
+  return res.data;
+}
+
+export async function deleteSandboxTable(table: string): Promise<void> {
+  await apiClient.delete(`/datasets/${encodeURIComponent(table)}`);
 }

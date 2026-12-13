@@ -7,7 +7,18 @@ import { QueryStage } from './components/QueryStage';
 import { ResultsPanel, ResultsData, SavedQuery } from './components/ResultsPanel';
 import { OrbStatus } from './components/VoiceOrb';
 import { DashboardPage } from './pages/DashboardPage';
-import { generateQuery, executeSql, getCurrentUser, UserOut } from './services/api';
+import { ImportDataModal } from './components/ImportDataModal';
+import { Card } from './components/ui/Card';
+import { Button } from './components/ui/Button';
+import {
+  generateQuery,
+  executeSql,
+  getCurrentUser,
+  listSandboxTables,
+  deleteSandboxTable,
+  SandboxTableInfo,
+  UserOut,
+} from './services/api';
 
 const ORB_STATES: OrbStatus[] = ['idle', 'listening', 'thinking', 'done', 'error'];
 
@@ -25,6 +36,10 @@ function MainApp() {
   const [results, setResults] = useState<ResultsData | null>(null);
   const [activeQueryTitle, setActiveQueryTitle] = useState<string>('Query Results');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [source, setSource] = useState<'demo' | 'sandbox'>('demo');
+  const [sandboxTables, setSandboxTables] = useState<SandboxTableInfo[]>([]);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const orbStatus = ORB_STATES[orbStatusIndex];
 
@@ -40,6 +55,44 @@ function MainApp() {
         });
     }
   }, []);
+
+  const refreshSandboxTables = async () => {
+    try {
+      const res = await listSandboxTables();
+      setSandboxTables(res.tables);
+    } catch {
+      setSandboxTables([]);
+    }
+  };
+
+  useEffect(() => {
+    if (source === 'sandbox' && currentUser) {
+      refreshSandboxTables();
+    }
+  }, [source, currentUser]);
+
+  const handleSourceChange = (nextSource: 'demo' | 'sandbox') => {
+    if (nextSource === source) return;
+    setSource(nextSource);
+    setResults(null);
+    setSqlQuery('');
+    setActiveQueryTitle('Query Results');
+    setErrorMessage(null);
+    setOrbStatusIndex(0);
+  };
+
+  const handleDeleteTable = async (tableName: string) => {
+    const confirmed = window.confirm(
+      `Delete table '${tableName}'? This can be undone within 24 hours.`
+    );
+    if (!confirmed) return;
+    try {
+      await deleteSandboxTable(tableName);
+      await refreshSandboxTables();
+    } catch (err) {
+      console.error('Failed to delete table:', err);
+    }
+  };
 
   const handleLogout = () => {
     localStorage.removeItem('queryspeak_access_token');
@@ -63,7 +116,7 @@ function MainApp() {
     setOrbStatusIndex(2); // 'thinking'
 
     try {
-      const response = await generateQuery(promptToRun);
+      const response = await generateQuery(promptToRun, source);
 
       setSqlQuery(response.generated_sql);
       const resData: ResultsData = {
@@ -166,34 +219,142 @@ function MainApp() {
         onLogout={handleLogout}
         leftSidebar={
           activeTab === 'workspace' ? (
-            <HistoryRail
-              items={historyItems}
-              selectedId={selectedId}
-              onSelectItem={handleSelectHistory}
-            />
+            <div className="flex flex-col gap-4">
+              <HistoryRail
+                items={historyItems}
+                selectedId={selectedId}
+                onSelectItem={handleSelectHistory}
+              />
+              {source === 'sandbox' && (
+                <Card className="p-4 flex flex-col gap-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-semibold text-muted uppercase tracking-wider">
+                      My Data
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setIsImportModalOpen(true)}
+                      className="text-xs font-medium text-accentTeal hover:underline"
+                    >
+                      + Add
+                    </button>
+                  </div>
+                  {sandboxTables.length === 0 ? (
+                    <p className="text-xs text-muted">No tables yet.</p>
+                  ) : (
+                    <ul className="flex flex-col gap-1.5">
+                      {sandboxTables.map((tbl) => (
+                        <li
+                          key={tbl.name}
+                          className="flex items-center justify-between text-xs py-1 px-2 rounded-lg bg-background border border-border/60"
+                        >
+                          <div className="truncate pr-2">
+                            <span className="font-mono font-medium text-ink">{tbl.name}</span>
+                            <span className="text-muted ml-1.5">
+                              ({tbl.rows}r, {tbl.columns.length}c)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            title={`Delete ${tbl.name}`}
+                            onClick={() => handleDeleteTable(tbl.name)}
+                            className="text-muted hover:text-error shrink-0"
+                          >
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              className="h-3.5 w-3.5"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <polyline points="3 6 5 6 21 6" />
+                              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                              <path d="M10 11v6" />
+                              <path d="M14 11v6" />
+                            </svg>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Card>
+              )}
+            </div>
           ) : undefined
         }
         rightSidebar={
           activeTab === 'workspace' ? (
-            <ResultsPanel
-              data={results}
-              queryTitle={activeQueryTitle}
-              activeSQL={sqlQuery}
-            />
+            source === 'sandbox' && sandboxTables.length === 0 && !results ? (
+              <Card className="p-6 flex flex-col items-center justify-center text-center gap-4">
+                <p className="text-sm text-muted">No data yet in your workspace.</p>
+                <Button variant="primary" onClick={() => setIsImportModalOpen(true)}>
+                  Add Data
+                </Button>
+              </Card>
+            ) : (
+              <ResultsPanel
+                data={results}
+                queryTitle={activeQueryTitle}
+                activeSQL={sqlQuery}
+              />
+            )
           ) : undefined
         }
       >
         {activeTab === 'workspace' ? (
-          <QueryStage
-            orbStatus={orbStatus}
-            onToggleOrbStatus={handleToggleOrbStatus}
-            transcript={transcript}
-            onTranscriptChange={setTranscript}
-            sqlQuery={sqlQuery}
-            onRunQuery={handleRunQuery}
-            onRunPrompt={handleRunPrompt}
-            errorMessage={errorMessage}
-          />
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <div className="inline-flex rounded-xl border border-border bg-surface p-1">
+                <button
+                  type="button"
+                  onClick={() => handleSourceChange('demo')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    source === 'demo'
+                      ? 'bg-accentTeal text-white'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Demo Data
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSourceChange('sandbox')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    source === 'sandbox'
+                      ? 'bg-accentTeal text-white'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  My Workspace
+                </button>
+              </div>
+              {source === 'sandbox' && (
+                <Button variant="primary" onClick={() => setIsImportModalOpen(true)}>
+                  Add Data
+                </Button>
+              )}
+            </div>
+
+            {toastMessage && (
+              <div className="rounded-xl bg-success/15 border border-success/30 px-4 py-2 text-xs text-success font-medium">
+                {toastMessage}
+              </div>
+            )}
+
+            <QueryStage
+              orbStatus={orbStatus}
+              onToggleOrbStatus={handleToggleOrbStatus}
+              transcript={transcript}
+              onTranscriptChange={setTranscript}
+              sqlQuery={sqlQuery}
+              onRunQuery={handleRunQuery}
+              onRunPrompt={handleRunPrompt}
+              errorMessage={errorMessage}
+            />
+          </div>
         ) : (
           <DashboardPage onReRunQuery={handleReRunFromDashboard} />
         )}
@@ -203,6 +364,16 @@ function MainApp() {
         isOpen={isAuthOpen}
         onClose={() => setIsAuthOpen(false)}
         onSuccess={(user) => setCurrentUser(user)}
+      />
+
+      <ImportDataModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        onImported={(count) => {
+          refreshSandboxTables();
+          setToastMessage(`Imported ${count} table(s)`);
+          setTimeout(() => setToastMessage(null), 4000);
+        }}
       />
     </>
   );
