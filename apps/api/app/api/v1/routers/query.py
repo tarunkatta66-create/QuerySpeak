@@ -13,6 +13,7 @@ from app.api.v1.deps import get_current_user
 from app.models.models import User, QueryHistory
 from app.schemas.query import QueryGenerateRequest, QueryGenerateResponse
 from app.services.llm_service import generate_sql_with_explanation
+from app.services.sandbox import ensure_sandbox, sandbox_engine
 from app.services.sql_guard import check_sql
 
 # FIXED: Removed prefix="/query" to avoid double-prefixing (/api/v1/query/query/generate)
@@ -87,6 +88,49 @@ async def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]
         raise e
 
 
+async def _get_sandbox_schema_context(user_id: int) -> str:
+    schema_name = f"u_{user_id}"
+    eng = sandbox_engine(user_id)
+    try:
+        async with eng.connect() as conn:
+            res = await conn.execute(
+                text(
+                    "SELECT table_name, column_name, data_type "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema = :s AND table_name NOT LIKE '_trash%' AND column_name <> '_qs_id' "
+                    "ORDER BY table_name, ordinal_position"
+                ),
+                {"s": schema_name},
+            )
+            cols_by_table: Dict[str, List[str]] = {}
+            for tname, cname, dtype in res.fetchall():
+                cols_by_table.setdefault(tname, []).append(f"{cname} {dtype}")
+        lines = ["Target Database Schema:"]
+        for tname, cols in cols_by_table.items():
+            lines.append(f"Table '{tname}':")
+            for col in cols:
+                lines.append(f"  - {col}")
+        return "\n".join(lines)
+    finally:
+        await eng.dispose()
+
+
+async def execute_sql_sandbox(user_id: int, sql: str) -> tuple[List[str], List[Dict[str, Any]], int, bool]:
+    start_time = time.time()
+    eng = sandbox_engine(user_id)
+    try:
+        async with eng.connect() as conn:
+            result = await conn.execute(text(sql))
+            columns = list(result.keys())
+            fetched = result.fetchmany(1001)
+            truncated = len(fetched) > 1000
+            rows = [dict(zip(columns, row)) for row in fetched[:1000]]
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return columns, rows, elapsed_ms, truncated
+    finally:
+        await eng.dispose()
+
+
 @router.post("/generate", response_model=QueryGenerateResponse)
 async def generate_and_execute_query(
     request: QueryGenerateRequest,
@@ -99,9 +143,24 @@ async def generate_and_execute_query(
             detail="Prompt query string cannot be empty.",
         )
 
+    is_sandbox = request.source == "sandbox"
+    mode = "sandbox" if is_sandbox else "demo"
+    own_schema = f"u_{current_user.id}" if is_sandbox else None
+    schema_override = None
+
+    if is_sandbox:
+        await ensure_sandbox(current_user.id)
+        schema_override = await _get_sandbox_schema_context(current_user.id)
+
     # 1. Translate prompt to SQL via LLM service
     try:
-        nl_query, generated_sql, explanation = generate_sql_with_explanation(request.prompt)
+        nl_query, generated_sql, explanation = generate_sql_with_explanation(
+            request.prompt,
+            schema_context_override=schema_override,
+            source=request.source,
+            mode=mode,
+            own_schema=own_schema,
+        )
     except ValueError as err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -109,25 +168,40 @@ async def generate_and_execute_query(
         )
 
     # 2. Enforce SQL guard
-    guard = check_sql(generated_sql, mode="demo", own_schema=None)
+    guard = check_sql(generated_sql, mode=mode, own_schema=own_schema)
     if not guard.ok:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
+    if is_sandbox and guard.kind != "read":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write operations are not enabled yet.")
 
-    # 3. Execute ONLY guard.sql against read-only demo database (with 1 retry on execution error)
+    # 3. Execute ONLY guard.sql against target database (with 1 retry on execution error)
     try:
-        columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
+        if is_sandbox:
+            columns, rows, execution_time_ms, truncated = await execute_sql_sandbox(current_user.id, guard.sql)
+        else:
+            columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
     except Exception as exec_err:
         try:
             nl_query, retry_sql, explanation = generate_sql_with_explanation(
-                request.prompt, error_context=str(exec_err)
+                request.prompt,
+                error_context=str(exec_err),
+                schema_context_override=schema_override,
+                source=request.source,
+                mode=mode,
+                own_schema=own_schema,
             )
         except ValueError as err:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
 
-        guard = check_sql(retry_sql, mode="demo", own_schema=None)
+        guard = check_sql(retry_sql, mode=mode, own_schema=own_schema)
         if not guard.ok:
             return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
-        columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
+        if is_sandbox and guard.kind != "read":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write operations are not enabled yet.")
+        if is_sandbox:
+            columns, rows, execution_time_ms, truncated = await execute_sql_sandbox(current_user.id, guard.sql)
+        else:
+            columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
 
     # 4. Save execution record to QueryHistory app metadata DB
     try:

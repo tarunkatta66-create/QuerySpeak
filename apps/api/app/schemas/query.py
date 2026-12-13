@@ -1,9 +1,10 @@
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Literal
 
 
 class QueryGenerateRequest(BaseModel):
     prompt: str = Field(..., json_schema_extra={"example": "Show me the top 5 customers by revenue"})
+    source: Literal["demo", "sandbox"] = "demo"
 
 
 class QueryGenerateResponse(BaseModel):

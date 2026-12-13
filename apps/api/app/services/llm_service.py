@@ -20,7 +20,7 @@ Response: {"sql": "SELECT name, category, price FROM products WHERE category = '
 """
 
 _CACHE_MAX = 200
-_QUERY_CACHE: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+_QUERY_CACHE: OrderedDict[tuple[str, str, str], tuple[str, str]] = OrderedDict()
 
 
 def _strip_fences(text: str) -> str:
@@ -57,11 +57,18 @@ def _call_groq(client: Groq, messages: list[dict[str, str]], model: str = "llama
         raise
 
 
-def generate_sql_with_explanation(prompt: str, error_context: Optional[str] = None) -> Tuple[str, str, str]:
-    schema_context = get_formatted_schema_context()
+def generate_sql_with_explanation(
+    prompt: str,
+    error_context: Optional[str] = None,
+    schema_context_override: Optional[str] = None,
+    source: str = "demo",
+    mode: str = "demo",
+    own_schema: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    schema_context = schema_context_override if schema_context_override is not None else get_formatted_schema_context()
     schema_hash = hashlib.sha256(schema_context.encode("utf-8")).hexdigest()
     normalized_question = " ".join(prompt.strip().lower().split())
-    cache_key = (normalized_question, schema_hash)
+    cache_key = (source, normalized_question, schema_hash)
 
     if error_context is None and cache_key in _QUERY_CACHE:
         _QUERY_CACHE.move_to_end(cache_key)
@@ -134,7 +141,7 @@ def generate_sql_with_explanation(prompt: str, error_context: Optional[str] = No
             "(tables: customers, products, orders, order_items). Try rephrasing."
         )
 
-    guard = check_sql(sql_text, mode="demo", own_schema=None)
+    guard = check_sql(sql_text, mode=mode, own_schema=own_schema)
     if not guard.ok:
         raise ValueError(f"Generated SQL failed safety validation: {guard.reason}")
 

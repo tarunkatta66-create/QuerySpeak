@@ -7,6 +7,10 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     SECRET_KEY: str
     GROQ_API_KEY: str
+    SANDBOX_DB_HOST: str = ""
+    SANDBOX_DB_PORT: int = 5432
+    SANDBOX_DB_NAME: str = "postgres"
+    SANDBOX_PROJECT_REF: str = ""
     BACKEND_CORS_ORIGINS: List[str] = ["https://query-speak.vercel.app", "http://localhost:5173"]
 
     class Config:
