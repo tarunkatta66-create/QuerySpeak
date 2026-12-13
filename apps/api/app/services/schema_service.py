@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, inspect
 
 DEMO_DB_ENV = os.getenv("READONLY_DEMO_DB_URL") or os.getenv("DEMO_DATABASE_URL")
 DEMO_DB_URL = (
-    DEMO_DB_ENV or "postgresql+psycopg2://postgres:postgres@localhost:5432/queryspeak_demo_shop"
+    DEMO_DB_ENV or "postgresql+psycopg2://postgres:postgres@localhost:5432/postgres"
 )
 
 # Mock schema fallback if MySQL database connection is offline during development/testing
@@ -76,7 +76,7 @@ def introspect_schema() -> Dict[str, List[str]]:
 
 def get_formatted_schema_context() -> str:
     schema = introspect_schema()
-    lines = ["Target Database Schema (queryspeak_demo_shop):"]
+    lines = ["Target Database Schema:"]
     for table, cols in schema.items():
         lines.append(f"Table '{table}':")
         for col in cols:

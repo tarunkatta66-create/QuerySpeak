@@ -13,10 +13,10 @@ FEW_SHOT_EXAMPLES = """
 Few-Shot Prompt Translation Examples:
 -------------------------------------
 User Prompt: "Top 5 customers by revenue"
-Response: {"sql": "SELECT c.name, COUNT(o.id) AS total_orders, SUM(oi.quantity * p.price) AS total_revenue FROM demo.customers c JOIN demo.orders o ON c.id = o.customer_id JOIN demo.order_items oi ON o.id = oi.order_id JOIN demo.products p ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY total_revenue DESC LIMIT 5", "explanation": "Top 5 customers ranked by total revenue."}
+Response: {"sql": "SELECT c.name, COUNT(o.id) AS total_orders, SUM(oi.quantity * p.price) AS total_revenue FROM customers c JOIN orders o ON c.id = o.customer_id JOIN order_items oi ON o.id = oi.order_id JOIN products p ON oi.product_id = p.id GROUP BY c.id, c.name ORDER BY total_revenue DESC LIMIT 5", "explanation": "Top 5 customers ranked by total revenue."}
 
 User Prompt: "Products in Electronics"
-Response: {"sql": "SELECT name, category, price FROM demo.products WHERE category = 'Electronics'", "explanation": "Lists all products in the Electronics category."}
+Response: {"sql": "SELECT name, category, price FROM products WHERE category = 'Electronics'", "explanation": "Lists all products in the Electronics category."}
 """
 
 _CACHE_MAX = 200
@@ -73,6 +73,7 @@ def generate_sql_with_explanation(prompt: str, error_context: Optional[str] = No
         "- PostgreSQL only.\n"
         "- Single SELECT statement only.\n"
         "- Use tables only from the provided schema.\n"
+        "- Always use bare table names exactly as listed in the schema (for example: FROM customers). NEVER prefix a table with any schema or database name (no demo., no public., no queryspeak_demo_shop.).\n"
         "- No comments in SQL.\n"
         "- Output strict JSON only with keys \"sql\" and \"explanation\": "
         "{\"sql\": \"...\", \"explanation\": \"...\"}.\n"
