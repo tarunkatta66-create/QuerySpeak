@@ -1,3 +1,4 @@
+import ssl
 import time
 import os
 from typing import List, Dict, Any
@@ -21,6 +22,7 @@ READONLY_DB_ENV = os.getenv("READONLY_DEMO_DB_URL") or os.getenv("DEMO_DATABASE_
 
 
 def _to_asyncpg_url(url: str) -> str:
+    url = url.split("?", 1)[0]
     if url.startswith("postgresql+psycopg2://"):
         return url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
     if url.startswith("postgres://"):
@@ -32,12 +34,17 @@ READONLY_DB_URL = _to_asyncpg_url(
     READONLY_DB_ENV or "postgresql+asyncpg://postgres:postgres@localhost:5432/queryspeak_demo_shop"
 )
 
+_ssl_ctx = ssl.create_default_context()
+_ssl_ctx.check_hostname = False
+_ssl_ctx.verify_mode = ssl.CERT_NONE
+
 _readonly_engine = (
     create_async_engine(
         READONLY_DB_URL,
         pool_size=3,
         max_overflow=2,
-        connect_args={"ssl": True},
+        pool_pre_ping=True,
+        connect_args={"ssl": _ssl_ctx, "statement_cache_size": 0},
     )
     if READONLY_DB_ENV
     else None
