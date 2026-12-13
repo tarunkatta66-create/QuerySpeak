@@ -18,22 +18,33 @@ FALLBACK_SCHEMA = {
 }
 
 
+def _to_sync_psycopg2_url(url: str) -> str:
+    base = url.split("?", 1)[0]
+    for prefix in ("postgresql+asyncpg://", "postgres://", "postgresql://"):
+        if base.startswith(prefix):
+            return "postgresql+psycopg2://" + base[len(prefix):]
+    return base
+
+
 def introspect_schema() -> Dict[str, List[str]]:
+    engine = None
     try:
+        sync_url = _to_sync_psycopg2_url(DEMO_DB_URL)
         engine = create_engine(
-            DEMO_DB_URL,
-            connect_args={"connect_timeout": 3, "sslmode": "require"}
+            sync_url,
+            connect_args={"sslmode": "require", "connect_timeout": 10},
+            pool_pre_ping=True,
         )
         inspector = inspect(engine)
-        table_names = inspector.get_table_names()
+        table_names = inspector.get_table_names(schema="demo")
 
         if not table_names:
             return FALLBACK_SCHEMA
 
         schema_info = {}
         for table in table_names:
-            columns = inspector.get_columns(table)
-            fks = inspector.get_foreign_keys(table)
+            columns = inspector.get_columns(table, schema="demo")
+            fks = inspector.get_foreign_keys(table, schema="demo")
 
             fk_map = {}
             for fk in fks:
@@ -58,6 +69,9 @@ def introspect_schema() -> Dict[str, List[str]]:
             print(f"SCHEMA INTROSPECTION ERROR: {repr(e)}")
             raise e
         return FALLBACK_SCHEMA
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 def get_formatted_schema_context() -> str:
