@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from collections import OrderedDict
 from typing import Optional, Tuple
 from groq import Groq
@@ -136,10 +137,13 @@ def generate_sql_with_explanation(
     explanation = str(parsed.get("explanation") or "")
 
     if sql_text.upper() == "NO_VALID_QUERY":
-        raise ValueError(
-            "I couldn't map that request to the available data "
-            "(tables: customers, products, orders, order_items). Try rephrasing."
-        )
+        print(f"LLM UNMAPPED RESPONSE: {raw_output}")
+        tables = re.findall(r"^Table '([^']+)':", schema_context, re.MULTILINE)
+        if tables:
+            raise ValueError(
+                f"I couldn't map that request to the available data (tables: {', '.join(tables)}). Try rephrasing."
+            )
+        raise ValueError("I couldn't map that request to the available data. Try rephrasing.")
 
     guard = check_sql(sql_text, mode=mode, own_schema=own_schema)
     if not guard.ok:
