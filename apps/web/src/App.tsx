@@ -23,6 +23,8 @@ function MainApp() {
   const [transcript, setTranscript] = useState<string>('');
   const [sqlQuery, setSqlQuery] = useState<string>('');
   const [results, setResults] = useState<ResultsData | null>(null);
+  const [activeQueryTitle, setActiveQueryTitle] = useState<string>('Query Results');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const orbStatus = ORB_STATES[orbStatusIndex];
 
@@ -45,7 +47,57 @@ function MainApp() {
     setCurrentUser(null);
   };
 
+  const extractErrorMessage = (err: any): string => {
+    const detail = err?.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    const error = err?.response?.data?.error;
+    if (typeof error === 'string' && error.trim()) return error;
+    return 'Something went wrong. Please try again.';
+  };
+
+  const handleRunPrompt = async (promptText: string) => {
+    const promptToRun = promptText.trim();
+    if (!promptToRun || orbStatus === 'thinking') return;
+
+    setErrorMessage(null);
+    setOrbStatusIndex(2); // 'thinking'
+
+    try {
+      const response = await generateQuery(promptToRun);
+
+      setSqlQuery(response.generated_sql);
+      const resData: ResultsData = {
+        columns: response.columns,
+        rows: response.rows,
+      };
+      setResults(resData);
+      setActiveQueryTitle(promptToRun);
+      setOrbStatusIndex(3); // 'done'
+
+      const newHistoryItem: HistoryItem = {
+        id: String(Date.now()),
+        query: promptToRun,
+        timestamp: 'Just now',
+        sql: response.generated_sql,
+        results: resData,
+      };
+      setHistoryItems((prev) => [newHistoryItem, ...prev]);
+      setSelectedId(newHistoryItem.id);
+    } catch (err) {
+      console.error('Text-to-SQL API error:', err);
+      setResults(null);
+      setSqlQuery('');
+      setActiveQueryTitle('Query Results');
+      setErrorMessage(extractErrorMessage(err));
+      setOrbStatusIndex(4); // 'error'
+    }
+  };
+
   const handleToggleOrbStatus = async (targetStatus?: OrbStatus) => {
+    if (targetStatus === 'idle') {
+      setOrbStatusIndex(0);
+      return;
+    }
     if (targetStatus === 'error') {
       setOrbStatusIndex(4);
       return;
@@ -55,44 +107,13 @@ function MainApp() {
     const nextStatus = ORB_STATES[nextIndex];
 
     if (nextStatus === 'listening') {
+      setErrorMessage(null);
       setOrbStatusIndex(1);
       return;
     }
 
-    if (nextStatus === 'thinking' || orbStatus === 'listening') {
-      const promptToRun = transcript.trim();
-      if (!promptToRun) {
-        setOrbStatusIndex(4); // 'error'
-        return;
-      }
-
-      // Transition to thinking while awaiting API response
-      setOrbStatusIndex(2); // 'thinking'
-
-      try {
-        const response = await generateQuery(promptToRun);
-
-        setSqlQuery(response.generated_sql);
-        const resData: ResultsData = {
-          columns: response.columns,
-          rows: response.rows,
-        };
-        setResults(resData);
-        setOrbStatusIndex(3); // 'done'
-
-        const newHistoryItem: HistoryItem = {
-          id: String(Date.now()),
-          query: promptToRun,
-          timestamp: 'Just now',
-          sql: response.generated_sql,
-          results: resData,
-        };
-        setHistoryItems((prev) => [newHistoryItem, ...prev]);
-        setSelectedId(newHistoryItem.id);
-      } catch (err) {
-        console.error('Text-to-SQL API error:', err);
-        setOrbStatusIndex(4); // 'error'
-      }
+    if (orbStatus === 'listening') {
+      setOrbStatusIndex(0); // 'idle'
       return;
     }
 
@@ -104,6 +125,8 @@ function MainApp() {
     setTranscript(item.query);
     setSqlQuery(item.sql);
     setResults(item.results);
+    setActiveQueryTitle(item.query);
+    setErrorMessage(null);
     setOrbStatusIndex(3); // 'done'
   };
 
@@ -127,6 +150,8 @@ function MainApp() {
     setTranscript(saved.query);
     setSqlQuery(saved.sql);
     setResults(saved.results);
+    setActiveQueryTitle(saved.query);
+    setErrorMessage(null);
     setOrbStatusIndex(3);
     setActiveTab('workspace');
   };
@@ -152,7 +177,7 @@ function MainApp() {
           activeTab === 'workspace' ? (
             <ResultsPanel
               data={results}
-              queryTitle={transcript || 'Query Results'}
+              queryTitle={activeQueryTitle}
               activeSQL={sqlQuery}
             />
           ) : undefined
@@ -166,6 +191,8 @@ function MainApp() {
             onTranscriptChange={setTranscript}
             sqlQuery={sqlQuery}
             onRunQuery={handleRunQuery}
+            onRunPrompt={handleRunPrompt}
+            errorMessage={errorMessage}
           />
         ) : (
           <DashboardPage onReRunQuery={handleReRunFromDashboard} />

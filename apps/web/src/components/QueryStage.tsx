@@ -13,6 +13,8 @@ interface QueryStageProps {
   onTranscriptChange: (text: string) => void;
   sqlQuery: string;
   onRunQuery: (sql: string) => void;
+  onRunPrompt: (prompt: string) => void;
+  errorMessage?: string | null;
 }
 
 export const QueryStage: React.FC<QueryStageProps> = ({
@@ -22,6 +24,8 @@ export const QueryStage: React.FC<QueryStageProps> = ({
   onTranscriptChange,
   sqlQuery,
   onRunQuery,
+  onRunPrompt,
+  errorMessage,
 }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [editedSQL, setEditedSQL] = useState(sqlQuery);
@@ -79,7 +83,7 @@ export const QueryStage: React.FC<QueryStageProps> = ({
             } catch {
               // ignore
             }
-            onToggleOrbStatus();
+            onToggleOrbStatus('idle');
           }
         };
 
@@ -149,6 +153,12 @@ export const QueryStage: React.FC<QueryStageProps> = ({
           </p>
         )}
 
+        {orbStatus === 'error' && errorMessage && (
+          <p className="text-xs text-error mt-2 font-medium">
+            {errorMessage}
+          </p>
+        )}
+
         {!isSpeechSupported && (
           <div className="mt-3">
             <Badge variant="default">
@@ -162,13 +172,30 @@ export const QueryStage: React.FC<QueryStageProps> = ({
           <label className="text-xs font-semibold text-muted uppercase tracking-wider block mb-1 text-left">
             Live Transcript
           </label>
-          <input
-            type="text"
-            value={transcript}
-            onChange={(e) => onTranscriptChange(e.target.value)}
-            placeholder="Speak or type a natural language query..."
-            className="w-full px-4 py-2.5 rounded-xl border border-border bg-background text-ink text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-accentTeal"
-          />
+          <div className="flex gap-2 items-end">
+            <textarea
+              rows={2}
+              value={transcript}
+              onChange={(e) => onTranscriptChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (transcript.trim() && orbStatus !== 'thinking') {
+                    onRunPrompt(transcript);
+                  }
+                }
+              }}
+              placeholder="Type or speak your question..."
+              className="flex-1 px-4 py-2.5 rounded-xl border border-border bg-background text-ink text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-accentTeal resize-none"
+            />
+            <Button
+              variant="primary"
+              disabled={!transcript.trim() || orbStatus === 'thinking'}
+              onClick={() => onRunPrompt(transcript)}
+            >
+              {orbStatus === 'thinking' ? 'Running...' : 'Run'}
+            </Button>
+          </div>
         </div>
       </Card>
 
