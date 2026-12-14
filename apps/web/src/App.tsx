@@ -8,14 +8,20 @@ import { ResultsPanel, ResultsData, SavedQuery } from './components/ResultsPanel
 import { OrbStatus } from './components/VoiceOrb';
 import { DashboardPage } from './pages/DashboardPage';
 import { ImportDataModal } from './components/ImportDataModal';
+import { PlanCard } from './components/PlanCard';
 import { Card } from './components/ui/Card';
 import { Button } from './components/ui/Button';
 import {
   generateQuery,
+  confirmPlan,
+  undoAction,
+  getActivity,
   executeSql,
   getCurrentUser,
   listSandboxTables,
   deleteSandboxTable,
+  QueryPlanResponse,
+  ActivityItem,
   SandboxTableInfo,
   UserOut,
 } from './services/api';
@@ -40,6 +46,14 @@ function MainApp() {
   const [sandboxTables, setSandboxTables] = useState<SandboxTableInfo[]>([]);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastUndoId, setToastUndoId] = useState<number | null>(null);
+  const [isUndoingToast, setIsUndoingToast] = useState(false);
+  const [activePlan, setActivePlan] = useState<QueryPlanResponse | null>(null);
+  const [isConfirmingPlan, setIsConfirmingPlan] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [isVoiceOriginated, setIsVoiceOriginated] = useState(false);
+  const [isActivityOpen, setIsActivityOpen] = useState(false);
+  const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
 
   const orbStatus = ORB_STATES[orbStatusIndex];
 
@@ -71,11 +85,39 @@ function MainApp() {
     }
   }, [source, currentUser]);
 
+  const refreshActivity = async () => {
+    try {
+      const res = await getActivity(30);
+      setActivityItems(res.items);
+    } catch {
+      setActivityItems([]);
+    }
+  };
+
+  useEffect(() => {
+    if (isActivityOpen && currentUser) {
+      refreshActivity();
+    }
+  }, [isActivityOpen, currentUser]);
+
+  const formatRelativeTime = (iso: string | null): string => {
+    if (!iso) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    return `${Math.floor(diffHr / 24)}d ago`;
+  };
+
   const handleSourceChange = (nextSource: 'demo' | 'sandbox') => {
     if (nextSource === source) return;
     setSource(nextSource);
     setResults(null);
     setSqlQuery('');
+    setActivePlan(null);
+    setConfirmError(null);
     setActiveQueryTitle('Query Results');
     setErrorMessage(null);
     setOrbStatusIndex(0);
@@ -113,11 +155,35 @@ function MainApp() {
     if (!promptToRun || orbStatus === 'thinking') return;
 
     setErrorMessage(null);
+    setConfirmError(null);
     setOrbStatusIndex(2); // 'thinking'
 
     try {
       const response = await generateQuery(promptToRun, source);
 
+      if (response.type === 'plan') {
+        setResults(null);
+        setSqlQuery('');
+        setActiveQueryTitle('Query Results');
+        setActivePlan(response);
+        setOrbStatusIndex(0); // 'idle'
+        if (isVoiceOriginated && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.speak(new SpeechSynthesisUtterance(response.summary));
+        }
+        return;
+      }
+
+      if (response.type === 'error') {
+        setResults(null);
+        setSqlQuery('');
+        setActivePlan(null);
+        setActiveQueryTitle('Query Results');
+        setErrorMessage(response.message || 'Something went wrong. Please try again.');
+        setOrbStatusIndex(4); // 'error'
+        return;
+      }
+
+      setActivePlan(null);
       setSqlQuery(response.generated_sql);
       const resData: ResultsData = {
         columns: response.columns,
@@ -140,9 +206,51 @@ function MainApp() {
       console.error('Text-to-SQL API error:', err);
       setResults(null);
       setSqlQuery('');
+      setActivePlan(null);
       setActiveQueryTitle('Query Results');
       setErrorMessage(extractErrorMessage(err));
       setOrbStatusIndex(4); // 'error'
+    }
+  };
+
+  const handleConfirmPlan = async (confirmText?: string) => {
+    if (!activePlan) return;
+    setIsConfirmingPlan(true);
+    setConfirmError(null);
+    try {
+      const res = await confirmPlan(activePlan.plan_token, confirmText);
+      setActivePlan(null);
+      setToastMessage(`Done. ${res.rowcount} row(s) affected.`);
+      setToastUndoId(res.undo_id);
+      setIsUndoingToast(false);
+      await refreshSandboxTables();
+      if (isActivityOpen) {
+        await refreshActivity();
+      }
+    } catch (err) {
+      setConfirmError(extractErrorMessage(err));
+    } finally {
+      setIsConfirmingPlan(false);
+    }
+  };
+
+  const handleUndoById = async (undoId: number, fromToast = false) => {
+    if (fromToast) setIsUndoingToast(true);
+    try {
+      await undoAction(undoId);
+      if (fromToast) {
+        setToastMessage('Undone.');
+        setToastUndoId(null);
+      }
+      await refreshSandboxTables();
+      if (isActivityOpen) {
+        await refreshActivity();
+      }
+    } catch (err) {
+      setToastMessage(extractErrorMessage(err));
+      setToastUndoId(null);
+    } finally {
+      if (fromToast) setIsUndoingToast(false);
     }
   };
 
@@ -282,12 +390,69 @@ function MainApp() {
                   )}
                 </Card>
               )}
+              {source === 'sandbox' && (
+                <Card className="p-4 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsActivityOpen((prev) => !prev)}
+                    className="flex items-center justify-between w-full text-xs font-semibold text-muted uppercase tracking-wider"
+                  >
+                    <span>Activity</span>
+                    <span>{isActivityOpen ? '−' : '+'}</span>
+                  </button>
+                  {isActivityOpen && (
+                    activityItems.length === 0 ? (
+                      <p className="text-xs text-muted">No activity yet.</p>
+                    ) : (
+                      <ul className="flex flex-col gap-2 max-h-60 overflow-y-auto">
+                        {activityItems.map((act) => (
+                          <li
+                            key={act.id}
+                            className="flex items-center justify-between text-xs py-1.5 px-2 rounded-lg bg-background border border-border/60"
+                          >
+                            <div className="truncate pr-2">
+                              <div className="font-medium text-ink">
+                                {act.kind.toUpperCase()} {act.table_name || ''}
+                              </div>
+                              <div className="text-[11px] text-muted">
+                                {formatRelativeTime(act.created_at)} · {act.status}
+                                {act.rowcount !== null ? ` · ${act.rowcount}r` : ''}
+                              </div>
+                            </div>
+                            {act.undoable && act.undo_id !== null && (
+                              <button
+                                type="button"
+                                onClick={() => handleUndoById(act.undo_id!, false)}
+                                className="text-xs font-semibold text-accentTeal hover:underline shrink-0"
+                              >
+                                Undo
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  )}
+                </Card>
+              )}
             </div>
           ) : undefined
         }
         rightSidebar={
           activeTab === 'workspace' ? (
-            source === 'sandbox' && sandboxTables.length === 0 && !results ? (
+            activePlan ? (
+              <PlanCard
+                plan={activePlan}
+                onConfirm={handleConfirmPlan}
+                onCancel={() => {
+                  setActivePlan(null);
+                  setConfirmError(null);
+                  setOrbStatusIndex(0);
+                }}
+                isConfirming={isConfirmingPlan}
+                confirmError={confirmError}
+              />
+            ) : source === 'sandbox' && sandboxTables.length === 0 && !results ? (
               <Card className="p-6 flex flex-col items-center justify-center text-center gap-4">
                 <p className="text-sm text-muted">No data yet in your workspace.</p>
                 <Button variant="primary" onClick={() => setIsImportModalOpen(true)}>
@@ -339,8 +504,18 @@ function MainApp() {
             </div>
 
             {toastMessage && (
-              <div className="rounded-xl bg-success/15 border border-success/30 px-4 py-2 text-xs text-success font-medium">
-                {toastMessage}
+              <div className="rounded-xl bg-success/15 border border-success/30 px-4 py-2 text-xs text-success font-medium flex items-center justify-between gap-3">
+                <span>{toastMessage}</span>
+                {toastUndoId !== null && (
+                  <button
+                    type="button"
+                    disabled={isUndoingToast}
+                    onClick={() => handleUndoById(toastUndoId, true)}
+                    className="font-semibold underline hover:opacity-80 disabled:opacity-50"
+                  >
+                    {isUndoingToast ? 'Undoing...' : 'Undo'}
+                  </button>
+                )}
               </div>
             )}
 
@@ -348,7 +523,10 @@ function MainApp() {
               orbStatus={orbStatus}
               onToggleOrbStatus={handleToggleOrbStatus}
               transcript={transcript}
-              onTranscriptChange={setTranscript}
+              onTranscriptChange={(text, fromVoice) => {
+                setTranscript(text);
+                setIsVoiceOriginated(Boolean(fromVoice));
+              }}
               sqlQuery={sqlQuery}
               onRunQuery={handleRunQuery}
               onRunPrompt={handleRunPrompt}

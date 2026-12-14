@@ -10,7 +10,7 @@ interface QueryStageProps {
   orbStatus: OrbStatus;
   onToggleOrbStatus: (targetStatus?: OrbStatus) => void;
   transcript: string;
-  onTranscriptChange: (text: string) => void;
+  onTranscriptChange: (text: string, fromVoice?: boolean) => void;
   sqlQuery: string;
   onRunQuery: (sql: string) => void;
   onRunPrompt: (prompt: string) => void;
@@ -74,7 +74,7 @@ export const QueryStage: React.FC<QueryStageProps> = ({
             }
           }
           if (currentTranscript) {
-            onTranscriptChange(currentTranscript);
+            onTranscriptChange(currentTranscript, true);
           }
           if (isFinalResult && !hasHandledFinal) {
             hasHandledFinal = true;
@@ -176,7 +176,7 @@ export const QueryStage: React.FC<QueryStageProps> = ({
             <textarea
               rows={2}
               value={transcript}
-              onChange={(e) => onTranscriptChange(e.target.value)}
+              onChange={(e) => onTranscriptChange(e.target.value, false)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
