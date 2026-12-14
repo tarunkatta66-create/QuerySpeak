@@ -106,10 +106,32 @@ async def _get_sandbox_schema_context(user_id: int) -> str:
             for tname, cname, dtype in res.fetchall():
                 cols_by_table.setdefault(tname, []).append(f"{cname} {dtype}")
         lines = ["Target Database Schema:"]
-        for tname, cols in cols_by_table.items():
-            lines.append(f"Table '{tname}':")
-            for col in cols:
-                lines.append(f"  - {col}")
+        sample_tables = len(cols_by_table) <= 15
+        async with eng.connect() as conn:
+            for tname, cols in cols_by_table.items():
+                lines.append(f"Table '{tname}':")
+                has_rows = False
+                if sample_tables:
+                    try:
+                        r = await conn.execute(text(f'SELECT 1 FROM "{schema_name}"."{tname}" LIMIT 1'))
+                        has_rows = r.scalar_one_or_none() is not None
+                    except Exception:
+                        has_rows = False
+
+                for col in cols:
+                    cname, dtype = col.split(" ", 1)
+                    examples_str = ""
+                    if has_rows and dtype.lower() in ("text", "character varying", "varchar", "character", "char"):
+                        try:
+                            s_res = await conn.execute(
+                                text(f'SELECT DISTINCT "{cname}" FROM "{schema_name}"."{tname}" WHERE "{cname}" IS NOT NULL LIMIT 3')
+                            )
+                            vals = [str(r[0])[:60].replace('"', "'") for r in s_res.fetchall() if r[0] is not None]
+                            if vals:
+                                examples_str = " — examples: " + ", ".join(f'"{v}"' for v in vals)
+                        except Exception:
+                            pass
+                    lines.append(f"  - {cname} ({dtype}){examples_str}")
         return "\n".join(lines)
     finally:
         await eng.dispose()

@@ -83,6 +83,7 @@ def generate_sql_with_explanation(
         "- Use tables only from the provided schema.\n"
         "- Always use bare table names exactly as listed in the schema (for example: FROM customers). NEVER prefix a table with any schema or database name (no demo., no public., no queryspeak_demo_shop.).\n"
         "- No comments in SQL.\n"
+        "- Text columns may contain free-form descriptions. When the question refers to a category or keyword that is not a column name, search for it inside the relevant text column using ILIKE '%keyword%' instead of returning NO_VALID_QUERY.\n"
         "- Output strict JSON only with keys \"sql\" and \"explanation\": "
         "{\"sql\": \"...\", \"explanation\": \"...\"}.\n"
         "- If the user's request cannot be answered with the given schema, output: "
