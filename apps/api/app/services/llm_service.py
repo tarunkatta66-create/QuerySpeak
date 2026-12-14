@@ -76,10 +76,15 @@ def generate_sql_with_explanation(
         cached_sql, cached_exp = _QUERY_CACHE[cache_key]
         return prompt, cached_sql, cached_exp
 
+    stmt_rule = (
+        "- Single SQL statement only (SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, or DROP TABLE).\n"
+        if mode == "sandbox"
+        else "- Single SELECT statement only.\n"
+    )
     system_prompt = (
         "You are a SQL generator. Rules:\n"
         "- PostgreSQL only.\n"
-        "- Single SELECT statement only.\n"
+        f"{stmt_rule}"
         "- Use tables only from the provided schema.\n"
         "- Always use bare table names exactly as listed in the schema (for example: FROM customers). NEVER prefix a table with any schema or database name (no demo., no public., no queryspeak_demo_shop.).\n"
         "- No comments in SQL.\n"

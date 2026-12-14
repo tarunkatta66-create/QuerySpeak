@@ -1,7 +1,7 @@
 import ssl
 import time
 import os
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -15,6 +15,7 @@ from app.schemas.query import QueryGenerateRequest, QueryGenerateResponse
 from app.services.llm_service import generate_sql_with_explanation
 from app.services.sandbox import ensure_sandbox, sandbox_engine
 from app.services.sql_guard import check_sql
+from app.services.write_plans import confirm_sandbox_write, plan_sandbox_write
 
 # FIXED: Removed prefix="/query" to avoid double-prefixing (/api/v1/query/query/generate)
 router = APIRouter(tags=["Query Engine"])
@@ -66,6 +67,11 @@ MOCK_RESULT_DATA = {
 
 class QueryExecuteRequest(BaseModel):
     sql: str
+
+
+class ConfirmPlanRequest(BaseModel):
+    plan_token: str
+    confirm_text: Optional[str] = None
 
 
 async def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]], int, bool]:
@@ -153,7 +159,7 @@ async def execute_sql_sandbox(user_id: int, sql: str) -> tuple[List[str], List[D
         await eng.dispose()
 
 
-@router.post("/generate", response_model=QueryGenerateResponse)
+@router.post("/generate")
 async def generate_and_execute_query(
     request: QueryGenerateRequest,
     current_user: User = Depends(get_current_user),
@@ -192,9 +198,9 @@ async def generate_and_execute_query(
     # 2. Enforce SQL guard
     guard = check_sql(generated_sql, mode=mode, own_schema=own_schema)
     if not guard.ok:
-        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"type": "error", "message": guard.reason})
     if is_sandbox and guard.kind != "read":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write operations are not enabled yet.")
+        return await plan_sandbox_write(current_user.id, guard)
 
     # 3. Execute ONLY guard.sql against target database (with 1 retry on execution error)
     try:
@@ -217,9 +223,9 @@ async def generate_and_execute_query(
 
         guard = check_sql(retry_sql, mode=mode, own_schema=own_schema)
         if not guard.ok:
-            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"error": guard.reason})
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"type": "error", "message": guard.reason})
         if is_sandbox and guard.kind != "read":
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write operations are not enabled yet.")
+            return await plan_sandbox_write(current_user.id, guard)
         if is_sandbox:
             columns, rows, execution_time_ms, truncated = await execute_sql_sandbox(current_user.id, guard.sql)
         else:
@@ -241,15 +247,26 @@ async def generate_and_execute_query(
         await db.rollback()
         print(f"Warning: Failed to save query history: {exc}")
 
-    return QueryGenerateResponse(
-        natural_language_query=nl_query,
-        generated_sql=guard.sql,
-        columns=columns,
-        rows=rows,
-        execution_time_ms=execution_time_ms,
-        was_successful=True,
-        truncated=truncated,
-        explanation=explanation,
+    return {
+        "type": "result",
+        "natural_language_query": nl_query,
+        "generated_sql": guard.sql,
+        "columns": columns,
+        "rows": rows,
+        "execution_time_ms": execution_time_ms,
+        "was_successful": True,
+        "truncated": truncated,
+        "explanation": explanation,
+    }
+
+
+@router.post("/confirm")
+async def confirm_write_plan(
+    request: ConfirmPlanRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return await confirm_sandbox_write(
+        current_user.id, request.plan_token, request.confirm_text
     )
 
 
