@@ -6,6 +6,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from groq import Groq
+from pydantic import BaseModel
 from sqlalchemy import text as sa_text
 
 from app.api.v1.deps import get_current_user
@@ -31,9 +32,39 @@ from app.services.sandbox import ensure_sandbox, sandbox_engine, sync_sandbox_en
 router = APIRouter(tags=["Datasets"])
 
 _TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_TRASH_NAME_RE = re.compile(r"^_trash_(\d+)_([a-z_][a-z0-9_]*)$")
 _MAX_TABLES = 10
 _MAX_TOTAL_ROWS = 200_000
 _MAX_DB_BYTES = 350 * 1024 * 1024
+
+
+class RestoreTrashRequest(BaseModel):
+    trashed_name: str
+
+
+def _parse_trash_name(trashed_name: str) -> Optional[tuple[int, str]]:
+    m = _TRASH_NAME_RE.match(trashed_name)
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2)
+
+
+async def _purge_expired_trash(conn, schema_name: str) -> None:
+    try:
+        res = await conn.execute(
+            sa_text(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = :s AND table_name LIKE '_trash_%'"
+            ),
+            {"s": schema_name},
+        )
+        now_ts = time.time()
+        for (tname,) in res.fetchall():
+            parsed = _parse_trash_name(tname)
+            if parsed and (now_ts - parsed[0]) > 86400:
+                await conn.execute(sa_text(f'DROP TABLE IF EXISTS "{schema_name}"."{tname}"'))
+    except Exception:
+        pass
 
 
 async def _extract_candidates(
@@ -224,7 +255,8 @@ async def list_sandbox_tables(current_user: User = Depends(get_current_user)):
 
     eng = sandbox_engine(uid)
     try:
-        async with eng.connect() as conn:
+        async with eng.begin() as conn:
+            await _purge_expired_trash(conn, schema_name)
             col_res = await conn.execute(
                 sa_text(
                     "SELECT table_name, column_name, data_type "
@@ -274,5 +306,97 @@ async def delete_sandbox_table(table: str, current_user: User = Depends(get_curr
                 sa_text(f'ALTER TABLE "{schema_name}"."{table}" RENAME TO "{trash_name}"')
             )
         return {"deleted": table, "archived_as": trash_name}
+    finally:
+        await eng.dispose()
+
+
+@router.get("/trash")
+async def list_trash_tables(current_user: User = Depends(get_current_user)):
+    uid = current_user.id
+    schema_name = f"u_{uid}"
+
+    async with admin_engine.connect() as conn:
+        sch_res = await conn.execute(
+            sa_text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :s"),
+            {"s": schema_name},
+        )
+        if sch_res.scalar_one_or_none() is None:
+            return {"tables": []}
+
+    eng = sandbox_engine(uid)
+    try:
+        async with eng.begin() as conn:
+            await _purge_expired_trash(conn, schema_name)
+            res = await conn.execute(
+                sa_text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = :s AND table_name LIKE '_trash_%' "
+                    "ORDER BY table_name DESC"
+                ),
+                {"s": schema_name},
+            )
+            now_ts = time.time()
+            items = []
+            for (tname,) in res.fetchall():
+                parsed = _parse_trash_name(tname)
+                if not parsed:
+                    continue
+                ts, orig_name = parsed
+                cnt_res = await conn.execute(sa_text(f'SELECT COUNT(*) FROM "{schema_name}"."{tname}"'))
+                row_count = int(cnt_res.scalar_one() or 0)
+                age_hours = round(max(0.0, (now_ts - ts) / 3600.0), 2)
+                items.append({
+                    "trashed_name": tname,
+                    "original_name": orig_name,
+                    "rows": row_count,
+                    "age_hours": age_hours,
+                })
+            return {"tables": items}
+    finally:
+        await eng.dispose()
+
+
+@router.post("/trash/restore")
+async def restore_trash_table(
+    request: RestoreTrashRequest,
+    current_user: User = Depends(get_current_user),
+):
+    parsed = _parse_trash_name(request.trashed_name)
+    if not parsed:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid trashed table name.")
+    _, orig_name = parsed
+
+    uid = current_user.id
+    schema_name = f"u_{uid}"
+    eng = sandbox_engine(uid)
+    try:
+        async with eng.begin() as conn:
+            trash_res = await conn.execute(
+                sa_text(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = :s AND table_name = :t"
+                ),
+                {"s": schema_name, "t": request.trashed_name},
+            )
+            if trash_res.scalar_one_or_none() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trashed table not found.")
+
+            orig_res = await conn.execute(
+                sa_text(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = :s AND table_name = :t"
+                ),
+                {"s": schema_name, "t": orig_name},
+            )
+            if orig_res.scalar_one_or_none() is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A table named '{orig_name}' already exists. Rename or delete it first, then restore.",
+                )
+
+            await conn.execute(
+                sa_text(f'ALTER TABLE "{schema_name}"."{request.trashed_name}" RENAME TO "{orig_name}"')
+            )
+        return {"restored": orig_name}
     finally:
         await eng.dispose()
