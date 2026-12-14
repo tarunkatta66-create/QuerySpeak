@@ -137,13 +137,13 @@ def generate_sql_with_explanation(
     explanation = str(parsed.get("explanation") or "")
 
     if sql_text.upper() == "NO_VALID_QUERY":
-        print(f"LLM UNMAPPED RESPONSE: {raw_output}")
+        print(f"LLM UNMAPPED QUERY RAW OUTPUT: {raw_output}")
         tables = re.findall(r"^Table '([^']+)':", schema_context, re.MULTILINE)
-        if tables:
-            raise ValueError(
-                f"I couldn't map that request to the available data (tables: {', '.join(tables)}). Try rephrasing."
-            )
-        raise ValueError("I couldn't map that request to the available data. Try rephrasing.")
+        table_list = ", ".join(tables) if tables else "none"
+        raise ValueError(
+            f"I couldn't map that request to the available data "
+            f"(tables: {table_list}). Try rephrasing."
+        )
 
     guard = check_sql(sql_text, mode=mode, own_schema=own_schema)
     if not guard.ok:
