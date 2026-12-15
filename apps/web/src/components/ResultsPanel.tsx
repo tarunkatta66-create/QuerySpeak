@@ -61,10 +61,18 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   }
 
   // Action Toolbar handlers
+  const csvCell = (value: unknown): string => {
+    if (value === null || value === undefined) return '""';
+    const raw = String(value);
+    const safe =
+      typeof value !== 'number' && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+
   const handleDownloadCSV = () => {
-    const headers = data.columns.join(',');
+    const headers = data.columns.map((col) => csvCell(col)).join(',');
     const rowLines = data.rows.map((row) =>
-      data.columns.map((col) => `"${String(row[col] ?? '').replace(/"/g, '""')}"`).join(',')
+      data.columns.map((col) => csvCell(row[col])).join(',')
     );
     const csvContent = [headers, ...rowLines].join('\n');
 

@@ -1,3 +1,5 @@
+import asyncio
+import re
 import ssl
 import time
 import os
@@ -94,6 +96,11 @@ async def execute_sql_readonly(sql: str) -> tuple[List[str], List[Dict[str, Any]
         raise e
 
 
+def _sanitize_sample(val: Any) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f\\\"]", " ", str(val))
+    return re.sub(r"\s+", " ", cleaned).strip()[:60]
+
+
 async def _get_sandbox_schema_context(user_id: int) -> str:
     schema_name = f"u_{user_id}"
     eng = sandbox_engine(user_id)
@@ -132,7 +139,9 @@ async def _get_sandbox_schema_context(user_id: int) -> str:
                             s_res = await conn.execute(
                                 text(f'SELECT DISTINCT "{cname}" FROM "{schema_name}"."{tname}" WHERE "{cname}" IS NOT NULL LIMIT 3')
                             )
-                            vals = [str(r[0])[:60].replace('"', "'") for r in s_res.fetchall() if r[0] is not None]
+                            vals = [
+                                s for s in (_sanitize_sample(r[0]) for r in s_res.fetchall() if r[0] is not None) if s
+                            ]
                             if vals:
                                 examples_str = " — examples: " + ", ".join(f'"{v}"' for v in vals)
                         except Exception:
@@ -182,7 +191,8 @@ async def generate_and_execute_query(
 
     # 1. Translate prompt to SQL via LLM service
     try:
-        nl_query, generated_sql, explanation = generate_sql_with_explanation(
+        nl_query, generated_sql, explanation = await asyncio.to_thread(
+            generate_sql_with_explanation,
             request.prompt,
             schema_context_override=schema_override,
             source=request.source,
@@ -210,7 +220,8 @@ async def generate_and_execute_query(
             columns, rows, execution_time_ms, truncated = await execute_sql_readonly(guard.sql)
     except Exception as exec_err:
         try:
-            nl_query, retry_sql, explanation = generate_sql_with_explanation(
+            nl_query, retry_sql, explanation = await asyncio.to_thread(
+                generate_sql_with_explanation,
                 request.prompt,
                 error_context=str(exec_err),
                 schema_context_override=schema_override,

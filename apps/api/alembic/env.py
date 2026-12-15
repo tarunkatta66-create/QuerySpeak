@@ -17,6 +17,16 @@ import app.models  # Import all models to ensure metadata registration
 # access to the values within the .ini file in use.
 config = context.config
 
+raw_db_url = os.environ.get("DATABASE_URL")
+if not raw_db_url:
+    raise RuntimeError("DATABASE_URL is not set")
+sync_url = raw_db_url.split("?", 1)[0]
+for _prefix in ("postgresql+asyncpg://", "postgres://", "postgresql://"):
+    if sync_url.startswith(_prefix):
+        sync_url = "postgresql+psycopg2://" + sync_url[len(_prefix):]
+        break
+config.set_main_option("sqlalchemy.url", sync_url.replace("%", "%%"))
+
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
 if config.config_file_name is not None:
@@ -27,7 +37,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = os.environ["DATABASE_URL"]
+    url = config.get_main_option("sqlalchemy.url")
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -42,11 +52,11 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = os.environ["DATABASE_URL"]
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args={"sslmode": "require"},
     )
 
     with connectable.connect() as connection:

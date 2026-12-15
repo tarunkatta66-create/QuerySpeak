@@ -22,6 +22,27 @@ apiClient.interceptors.request.use((config) => {
   return Promise.reject(error);
 });
 
+let hasHandledUnauthorized = false;
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const statusCode = error?.response?.status;
+    const reqUrl = String(error?.config?.url || '');
+    if (
+      statusCode === 401 &&
+      !reqUrl.includes('/auth/login') &&
+      !reqUrl.includes('/auth/register') &&
+      !hasHandledUnauthorized
+    ) {
+      hasHandledUnauthorized = true;
+      localStorage.removeItem('queryspeak_access_token');
+      window.location.reload();
+    }
+    return Promise.reject(error);
+  }
+);
+
 export interface UserOut {
   id: number;
   email: string;

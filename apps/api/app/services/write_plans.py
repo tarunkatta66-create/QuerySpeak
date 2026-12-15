@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 import uuid
 from datetime import timedelta
@@ -13,6 +14,8 @@ from app.core.database import engine as admin_engine
 from app.core.security import ALGORITHM, create_access_token
 from app.services.sandbox import sandbox_engine
 from app.services.sql_guard import GuardResult, add_returning_id, build_preimage, check_sql
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_db_error(exc: Exception) -> str:
@@ -253,21 +256,30 @@ async def undo_sandbox_write(user_id: int, undo_id: int) -> Dict[str, Any]:
     async with admin_engine.begin() as conn:
         res = await conn.execute(
             text(
-                "SELECT id, audit_id, kind, table_name, payload "
-                "FROM public.undo_log "
-                "WHERE id = :id AND user_id = :uid AND undone_at IS NULL"
+                "UPDATE public.undo_log SET undone_at = now() "
+                "WHERE id = :id AND user_id = :uid AND undone_at IS NULL "
+                "RETURNING id, audit_id, kind, table_name, payload"
             ),
             {"id": undo_id, "uid": user_id},
         )
         row = res.fetchone()
         if row is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Undo record not found.")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nothing to undo.")
 
         _, audit_id, kind, table_name, payload = row
-        if payload is None:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This action cannot be undone.")
-        if isinstance(payload, str):
-            payload = json.loads(payload)
+
+    async def _release_claim() -> None:
+        async with admin_engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE public.undo_log SET undone_at = NULL WHERE id = :id AND user_id = :uid"),
+                {"id": undo_id, "uid": user_id},
+            )
+
+    if payload is None:
+        await _release_claim()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This action cannot be undone.")
+    if isinstance(payload, str):
+        payload = json.loads(payload)
 
     schema_name = f"u_{user_id}"
     sb_eng = sandbox_engine(user_id)
@@ -324,15 +336,21 @@ async def undo_sandbox_write(user_id: int, undo_id: int) -> Dict[str, Any]:
                 )
             else:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This action cannot be undone.")
+    except HTTPException:
+        await _release_claim()
+        raise
+    except Exception:
+        logger.exception("Undo failed for undo_id=%s", undo_id)
+        await _release_claim()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot undo: the table was changed or dropped after this action.",
+        )
     finally:
         await sb_eng.dispose()
 
-    async with admin_engine.begin() as conn:
-        await conn.execute(
-            text("UPDATE public.undo_log SET undone_at = now() WHERE id = :id"),
-            {"id": undo_id},
-        )
-        if audit_id is not None:
+    if audit_id is not None:
+        async with admin_engine.begin() as conn:
             await conn.execute(
                 text("UPDATE public.audit_log SET status = 'undone' WHERE id = :aid"),
                 {"aid": audit_id},

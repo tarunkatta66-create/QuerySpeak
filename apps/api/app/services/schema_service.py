@@ -1,5 +1,6 @@
 from typing import Dict, Any, List
 import os
+import time
 from sqlalchemy import create_engine, inspect
 
 
@@ -18,6 +19,11 @@ FALLBACK_SCHEMA = {
 }
 
 
+_SCHEMA_CACHE_TTL = 600.0
+_schema_cache: Dict[str, List[str]] | None = None
+_schema_cache_ts: float = 0.0
+
+
 def _to_sync_psycopg2_url(url: str) -> str:
     base = url.split("?", 1)[0]
     for prefix in ("postgresql+asyncpg://", "postgres://", "postgresql://"):
@@ -27,6 +33,11 @@ def _to_sync_psycopg2_url(url: str) -> str:
 
 
 def introspect_schema() -> Dict[str, List[str]]:
+    global _schema_cache, _schema_cache_ts
+    now = time.monotonic()
+    if _schema_cache is not None and (now - _schema_cache_ts) < _SCHEMA_CACHE_TTL:
+        return _schema_cache
+
     engine = None
     try:
         sync_url = _to_sync_psycopg2_url(DEMO_DB_URL)
@@ -63,6 +74,8 @@ def introspect_schema() -> Dict[str, List[str]]:
 
             schema_info[table] = col_defs
 
+        _schema_cache = schema_info
+        _schema_cache_ts = time.monotonic()
         return schema_info
     except Exception as e:
         if DEMO_DB_ENV:

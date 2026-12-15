@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { ThemeProvider } from './components/ui/ThemeProvider';
 import { AppShell } from './components/ui/AppShell';
 import { AuthModal } from './components/ui/AuthModal';
@@ -54,6 +54,7 @@ function MainApp() {
   const [isVoiceOriginated, setIsVoiceOriginated] = useState(false);
   const [isActivityOpen, setIsActivityOpen] = useState(false);
   const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
+  const queryRequestCounterRef = useRef(0);
 
   const orbStatus = ORB_STATES[orbStatusIndex];
 
@@ -113,6 +114,7 @@ function MainApp() {
 
   const handleSourceChange = (nextSource: 'demo' | 'sandbox') => {
     if (nextSource === source) return;
+    queryRequestCounterRef.current += 1;
     setSource(nextSource);
     setResults(null);
     setSqlQuery('');
@@ -154,12 +156,14 @@ function MainApp() {
     const promptToRun = promptText.trim();
     if (!promptToRun || orbStatus === 'thinking') return;
 
+    const requestId = ++queryRequestCounterRef.current;
     setErrorMessage(null);
     setConfirmError(null);
     setOrbStatusIndex(2); // 'thinking'
 
     try {
       const response = await generateQuery(promptToRun, source);
+      if (queryRequestCounterRef.current !== requestId) return;
 
       if (response.type === 'plan') {
         setResults(null);
@@ -203,6 +207,7 @@ function MainApp() {
       setHistoryItems((prev) => [newHistoryItem, ...prev]);
       setSelectedId(newHistoryItem.id);
     } catch (err) {
+      if (queryRequestCounterRef.current !== requestId) return;
       console.error('Text-to-SQL API error:', err);
       setResults(null);
       setSqlQuery('');

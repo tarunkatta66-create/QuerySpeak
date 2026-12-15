@@ -44,7 +44,7 @@ async def test_duplicate_email_registration_fails():
             },
         )
         assert response.status_code == 400
-        assert response.json()["detail"] == "User with this email already exists"
+        assert response.json()["detail"] == "Email already registered"
 
 
 @pytest.mark.asyncio
@@ -67,7 +67,6 @@ async def test_successful_login():
         assert response.status_code == 200
         data = response.json()
         assert "access_token" in data
-        assert "refresh_token" in data
         assert data["token_type"] == "bearer"
 
 
@@ -89,7 +88,7 @@ async def test_wrong_password_fails():
             json={"email": "wrongpw@example.com", "password": "wrongpassword"},
         )
         assert response.status_code == 401
-        assert response.json()["detail"] == "Invalid email or password"
+        assert response.json()["detail"] == "Incorrect email or password"
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,7 @@ def _strip_fences(text: str) -> str:
     return s
 
 
-def _call_groq(client: Groq, messages: list[dict[str, str]], model: str = "llama-3.3-70b-versatile") -> str:
+def _call_groq(client: Groq, messages: list[dict[str, str]], model: str = "openai/gpt-oss-120b") -> str:
     try:
         response = client.chat.completions.create(
             model=model,
@@ -110,7 +110,7 @@ def generate_sql_with_explanation(
     ]
 
     try:
-        client = Groq(api_key=settings.GROQ_API_KEY)
+        client = Groq(api_key=settings.GROQ_API_KEY, timeout=25.0, max_retries=1)
         raw_output = _call_groq(client, messages)
     except Exception as exc:
         print(f"GROQ ERROR DETAIL: {repr(exc)}")

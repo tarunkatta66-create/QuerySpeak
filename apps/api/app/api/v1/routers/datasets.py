@@ -72,28 +72,41 @@ async def _extract_candidates(
     text_input: Optional[str],
 ) -> list[TableCandidate]:
     if file is not None:
-        data = await file.read()
-        if len(data) > MAX_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File exceeds maximum size of {MAX_BYTES // (1024 * 1024)} MB.",
-            )
-        return read_upload(file.filename or "upload", data)
+        buf = bytearray()
+        while True:
+            chunk = await file.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"File exceeds maximum size of {MAX_BYTES // (1024 * 1024)} MB.",
+                )
+        return read_upload(file.filename or "upload", bytes(buf))
 
     if text_input is not None and text_input.strip():
+        if len(text_input) > MAX_TEXT_CHARS * 4:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Text input exceeds maximum allowed size.",
+            )
         snippet = text_input[:MAX_TEXT_CHARS]
         candidate = text_to_candidate(snippet, "pasted_data")
         if candidate is not None:
             return [candidate]
 
-        client = Groq(api_key=settings.GROQ_API_KEY)
-        resp = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": TEXT_EXTRACT_PROMPT + snippet}],
-            temperature=0,
-            max_tokens=2048,
-        )
-        raw = (resp.choices[0].message.content or "").strip()
+        def _extract_via_groq() -> str:
+            client = Groq(api_key=settings.GROQ_API_KEY, timeout=25.0, max_retries=1)
+            resp = client.chat.completions.create(
+                model="openai/gpt-oss-120b",
+                messages=[{"role": "user", "content": TEXT_EXTRACT_PROMPT + snippet}],
+                temperature=0,
+                max_tokens=2048,
+            )
+            return (resp.choices[0].message.content or "").strip()
+
+        raw = await asyncio.to_thread(_extract_via_groq)
         return [parse_llm_table(raw)]
 
     raise HTTPException(
